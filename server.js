@@ -11,8 +11,6 @@ const GalleryItem = require("./models/GalleryItem");
 const orderRouter = require("./routes/orderRouter");
 
 const app = express();
-
-// IMPORTANT for Vercel: must use process.env.PORT
 const PORT = process.env.PORT || 3000;
 
 const USER_JSON_PATH = path.join(__dirname, "user.json");
@@ -35,7 +33,6 @@ app.use(express.urlencoded({ extended: false }));
 app.use(
   clientSessions({
     cookieName: "session",
-    // Use stable secret for deployment (NOT random each start)
     secret: process.env.SESSION_SECRET || "web322-gallery3-secret",
     duration: 20 * 60 * 1000,
     activeDuration: 5 * 60 * 1000
@@ -44,19 +41,34 @@ app.use(
 
 // ------------------- DB CONNECT -------------------
 const MONGODB_URI = process.env.MONGODB_URI;
-if (!MONGODB_URI) {
-  console.error("ERROR: Missing MONGODB_URI environment variable.");
-  console.error("Set it to your MongoDB Atlas connection string.");
-  process.exit(1);
+
+let dbConnected = false;
+
+async function connectToMongo() {
+  if (!MONGODB_URI) {
+    console.error("ERROR: Missing MONGODB_URI environment variable.");
+    dbConnected = false;
+    return;
+  }
+
+  // Reuse existing connection in serverless (important on Vercel)
+  if (mongoose.connection.readyState === 1) {
+    dbConnected = true;
+    return;
+  }
+
+  try {
+    await mongoose.connect(MONGODB_URI);
+    console.log("Connected to MongoDB");
+    dbConnected = true;
+  } catch (err) {
+    console.error("MongoDB connection error:", err);
+    dbConnected = false;
+  }
 }
 
-mongoose
-  .connect(MONGODB_URI)
-  .then(() => console.log("Connected to MongoDB"))
-  .catch((err) => {
-    console.error("MongoDB connection error:", err);
-    process.exit(1);
-  });
+// Kick off connection (don’t block app start)
+connectToMongo();
 
 // ------------------- HELPERS -------------------
 function loadUsers() {
@@ -114,11 +126,16 @@ app.post("/login", async (req, res) => {
     });
   }
 
-  // SUCCESS: create session cookie
   req.session.user = username;
 
-  // Gallery 3 requirement: initialize all statuses to "A" when user first logs on
-  await GalleryItem.updateMany({}, { $set: { status: "A" } });
+  // Ensure DB is connected before DB operations
+  await connectToMongo();
+
+  if (dbConnected) {
+    await GalleryItem.updateMany({}, { $set: { status: "A" } });
+  } else {
+    console.warn("Skipping GalleryItem.updateMany - DB not connected");
+  }
 
   return res.redirect("/");
 });
@@ -200,11 +217,17 @@ app.post("/register", (req, res) => {
   return res.redirect("/");
 });
 
-// ------------------- ORDER ROUTER (Gallery 3) -------------------
+// ------------------- ORDER ROUTER -------------------
 app.use(orderRouter);
 
-// ------------------- GALLERY (DB-BASED, ONLY AVAILABLE) -------------------
+// ------------------- GALLERY -------------------
 app.get("/", ensureLogin, async (req, res) => {
+  await connectToMongo();
+
+  if (!dbConnected) {
+    return res.status(500).send("Database not connected. Check MONGODB_URI on Vercel.");
+  }
+
   const selectedFromQuery = req.query.selected ? String(req.query.selected) : null;
 
   const available = await GalleryItem.find({ status: "A" })
@@ -214,7 +237,6 @@ app.get("/", ensureLogin, async (req, res) => {
   const defaultImage = available.length > 0 ? available[0].filename : null;
 
   let selectedImage = defaultImage;
-
   if (selectedFromQuery && available.some((x) => x.filename === selectedFromQuery)) {
     selectedImage = selectedFromQuery;
   }
@@ -236,6 +258,12 @@ app.get("/", ensureLogin, async (req, res) => {
 });
 
 app.post("/show", ensureLogin, async (req, res) => {
+  await connectToMongo();
+
+  if (!dbConnected) {
+    return res.status(500).send("Database not connected. Check MONGODB_URI on Vercel.");
+  }
+
   const requested = req.body && req.body.image ? String(req.body.image) : null;
 
   const available = await GalleryItem.find({ status: "A" })
@@ -263,9 +291,12 @@ app.post("/show", ensureLogin, async (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Gallery server running at http://localhost:${PORT}`);
-});
+// Local start
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Gallery server running at http://localhost:${PORT}`);
+  });
+}
 
-// Export for Vercel serverless (harmless locally)
+// Export for Vercel
 module.exports = app;
